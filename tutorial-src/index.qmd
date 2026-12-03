@@ -12,4 +12,10 @@ This site hosts the **MERMAID Image Classification Open Data Tutorial**.
 
 -   Go to the [Tutorial in Python](image-classification-open-data-tutorial_Python.html).
 
+It also hosts a tutorial on **translating CoralNet labels to MERMAID with the LabelMapping API**:
+
+-   Go to the [LabelMapping tutorial in R](labelmapping-tutorial_R.html).
+
+-   Go to the [LabelMapping tutorial in Python](labelmapping-tutorial_Python.html).
+
 -   Repo: <https://github.com/data-mermaid/image-classification-open-data>

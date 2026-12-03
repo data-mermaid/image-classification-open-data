@@ -1,0 +1,329 @@
+---
+title: "Translating CoralNet labels to MERMAID with the LabelMapping API"
+subtitle: "R version"
+date: 12/03/2026
+format:
+  html: #for website
+    embed-resources: true
+editor: visual
+toc: true
+title-block-banner: "#f0f3f5"
+title-block-banner-color: "black"
+include-after-body: "footer.html"
+---
+
+Image annotation platforms each use their own labels. CoralNet sources define their own labelsets, ReefCloud has its own label scheme, and MERMAID uses a hierarchy of **benthic attributes** (for example *Porites astreoides* → *Porites* → Hard coral) combined with optional **growth forms** (Massive, Branching, Encrusting, ...).
+
+MERMAID's **LabelMapping** endpoint is a crosswalk between those schemes: each row says that a provider's label corresponds to a MERMAID benthic attribute and, where relevant, a growth form.
+
+```
+https://api.datamermaid.org/v1/classification/labelmappings/
+```
+
+The endpoint is public, so no MERMAID account or login is needed. This tutorial uses it to:
+
+1.  see what the crosswalk contains;
+2.  look up a single CoralNet label;
+3.  go the other way, from a MERMAID attribute and growth form to CoralNet labels;
+4.  translate a whole CoralNet source's annotations into MERMAID taxonomy;
+5.  roll those annotations up to MERMAID's top-level benthic categories and compute percent cover;
+6.  understand where the translation loses detail.
+
+The example data is the public CoralNet source [Little Cayman MarineGEO](https://coralnet.ucsd.edu/source/4091/) (source 4091), as stored in the community `coral-reef-training` bucket.
+
+------------------------------------------------------------------------
+
+## Setting up the environment
+
+We use [`mermaidr`](https://data-mermaid.github.io/mermaidr/), MERMAID's R package, plus a few tidyverse packages.
+
+```{r}
+#| label: setup
+#| warning: false
+#| message: false
+options(scipen = 999) #turn off scientific notation
+
+#install.packages(c("remotes", "dplyr", "tidyr", "readr", "jsonlite"))
+#remotes::install_github("data-mermaid/mermaidr")
+
+library(mermaidr)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(jsonlite)
+
+# CoralNet source 4091 in the community training bucket (public, read over https)
+source_url <- "https://coral-reef-training.s3.us-east-1.amazonaws.com/coralnet/s4091/"
+```
+
+------------------------------------------------------------------------
+
+## 1. What is in the crosswalk?
+
+`mermaid_get_classification_labelmappings()` downloads the whole crosswalk as a tibble.
+
+```{r}
+#| label: crosswalk
+crosswalk <- mermaid_get_classification_labelmappings()
+head(crosswalk)
+```
+
+Each row has:
+
+| Column | Meaning |
+|------------------------------------|------------------------------------|
+| `provider` | `CoralNet` or `ReefCloud` |
+| `provider_id` | The provider's label ID. For CoralNet this is the global label ID, the number in a label's URL (`coralnet.ucsd.edu/label/<id>/`) |
+| `provider_label` | The provider's label name |
+| `benthic_attribute` | The MERMAID benthic attribute it maps to |
+| `growth_form` | The MERMAID growth form, if the label implies one (often `NA`) |
+
+A quick summary per provider:
+
+```{r}
+#| label: crosswalk-summary
+crosswalk %>%
+  group_by(provider) %>%
+  summarise(
+    mappings = n(),
+    mermaid_attributes = n_distinct(benthic_attribute),
+    with_growth_form = sum(!is.na(growth_form))
+  )
+```
+
+Many provider labels can point at the same MERMAID attribute, which is why there are fewer distinct attributes than mappings. Section 6 comes back to that.
+
+For the rest of the tutorial we only need the CoralNet rows. You can also ask for them directly with `mermaid_get_classification_labelmappings("CoralNet")`.
+
+```{r}
+#| label: coralnet-crosswalk
+coralnet <- crosswalk %>%
+  filter(provider == "CoralNet")
+```
+
+------------------------------------------------------------------------
+
+## 2. Looking up a single CoralNet label
+
+With the crosswalk in hand, a lookup is a filter.
+
+By label name:
+
+```{r}
+#| label: lookup-by-name
+coralnet %>%
+  filter(provider_label == "Thick turf algae") %>%
+  select(provider_id, provider_label, benthic_attribute, growth_form)
+```
+
+By CoralNet label ID, which is safer than the name because names are not guaranteed to be unique across CoralNet. IDs are stored as text:
+
+```{r}
+#| label: lookup-by-id
+coralnet %>%
+  filter(provider_id == "2453") %>%
+  select(provider_id, provider_label, benthic_attribute, growth_form)
+```
+
+------------------------------------------------------------------------
+
+## 3. From a MERMAID attribute back to CoralNet labels
+
+The same works in the other direction. Which CoralNet labels map to MERMAID's *Sponge* attribute, and with which growth forms?
+
+```{r}
+#| label: reverse-lookup
+coralnet %>%
+  filter(benthic_attribute == "Sponge") %>%
+  count(growth_form, sort = TRUE)
+```
+
+Adding a growth form narrows it further, for example to massive sponges:
+
+```{r}
+#| label: reverse-lookup-growth-form
+coralnet %>%
+  filter(benthic_attribute == "Sponge", growth_form == "Massive") %>%
+  select(provider_id, provider_label, benthic_attribute, growth_form)
+```
+
+This is how you would find every CoralNet label that should count towards a MERMAID category when assembling data from several sources.
+
+------------------------------------------------------------------------
+
+## 4. Translating a CoralNet source's annotations
+
+Each CoralNet source in the bucket has an `annotations.csv` with one row per annotated point. The columns that matter here are `Image ID`, `Row`, `Column`, `Label ID` and `Status`.
+
+Read `Label ID` as text so that it matches the crosswalk's `provider_id`. If the types differ, the join below fails.
+
+```{r}
+#| label: load-annotations
+annotations <- read_csv(
+  paste0(source_url, "annotations.csv"),
+  col_types = cols(`Image ID` = col_character(), `Label ID` = col_character())
+) %>%
+  filter(Status == "Confirmed") # keep only confirmed (human-verified) points
+
+cat(
+  format(nrow(annotations), big.mark = ","), "confirmed points on",
+  n_distinct(annotations$`Image ID`), "images, using",
+  n_distinct(annotations$`Label ID`), "CoralNet labels\n"
+)
+```
+
+Join on the CoralNet **label ID**, not the short code in `Label code`, because short codes are chosen per source while label IDs are global.
+
+`relationship = "many-to-one"` makes dplyr raise an error if any CoralNet label maps to more than one MERMAID row, which would otherwise duplicate points (see section 6).
+
+```{r}
+#| label: join-crosswalk
+mapped <- annotations %>%
+  left_join(
+    coralnet %>% select(provider_id, provider_label, benthic_attribute, growth_form),
+    by = c("Label ID" = "provider_id"),
+    relationship = "many-to-one"
+  )
+
+mapped %>%
+  select(`Image ID`, Row, Column, provider_label, benthic_attribute, growth_form) %>%
+  head()
+```
+
+### How much of the source is covered?
+
+The crosswalk is still growing, so a few labels in any given source may not be mapped yet. Always check what share of points translated before going further:
+
+```{r}
+#| label: coverage
+is_mapped <- !is.na(mapped$benthic_attribute)
+
+cat(
+  "Points mapped to a MERMAID attribute: ", round(100 * mean(is_mapped), 1), "%\n",
+  "CoralNet labels without a mapping:    ", n_distinct(mapped$`Label ID`[!is_mapped]), "\n",
+  sep = ""
+)
+```
+
+Here almost every point translates, so we drop the rest. If a source you care about has a large unmapped share, let the MERMAID team know which labels are missing.
+
+```{r}
+#| label: drop-unmapped
+mapped <- mapped %>%
+  filter(!is.na(benthic_attribute))
+```
+
+------------------------------------------------------------------------
+
+## 5. Rolling up to MERMAID benthic categories
+
+MERMAID benthic attributes form a tree, and every attribute knows the top-level category at the root of its tree (Hard coral, Soft coral, Macroalgae, Turf algae, Sand, ...).
+
+We read that from the public benthic attributes endpoint with `jsonlite`, because `mermaid_get_reference("benthicattributes")` doesn't include the top-level category. The crosswalk gives attribute names rather than IDs, so we join on the name. MERMAID benthic attribute names are unique, so this is safe.
+
+```{r}
+#| label: benthic-attributes
+benthic_attributes <- fromJSON(
+  "https://api.datamermaid.org/v1/benthicattributes/?limit=5000"
+)$results
+
+# top_level_category is an attribute ID; turn it into a name
+attribute_categories <- benthic_attributes %>%
+  select(id, name, top_level_category) %>%
+  left_join(
+    benthic_attributes %>% select(top_level_category = id, category = name),
+    by = "top_level_category"
+  ) %>%
+  select(benthic_attribute = name, category)
+
+mapped <- mapped %>%
+  left_join(attribute_categories, by = "benthic_attribute")
+
+mapped %>%
+  count(category, sort = TRUE)
+```
+
+The *Other* category holds things that aren't benthos, such as shadows and transect tape. Leave those points out so they don't dilute the cover of real benthic categories.
+
+Percent cover is calculated per image (the category's share of that image's remaining points) and then averaged across images. `complete()` adds explicit zeros for categories absent from an image, so they count towards the average.
+
+```{r}
+#| label: percent-cover
+benthic <- mapped %>%
+  filter(category != "Other")
+
+cover_per_image <- benthic %>%
+  count(`Image ID`, category) %>%
+  group_by(`Image ID`) %>%
+  mutate(cover_pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  complete(`Image ID`, category, fill = list(n = 0, cover_pct = 0))
+
+cover_per_image %>%
+  group_by(category) %>%
+  summarise(
+    mean_cover_pct = round(mean(cover_pct), 1),
+    sd = round(sd(cover_pct), 1)
+  ) %>%
+  arrange(desc(mean_cover_pct))
+```
+
+The same approach works at a finer level: count `benthic_attribute` instead of `category` for attribute-level cover, for example hard coral by genus or species.
+
+```{r}
+#| label: hard-coral-attributes
+benthic %>%
+  filter(category == "Hard coral") %>%
+  count(benthic_attribute, sort = TRUE) %>%
+  head(10)
+```
+
+------------------------------------------------------------------------
+
+## 6. Where the translation loses detail
+
+The crosswalk is **many-to-one**: several CoralNet labels can map to the same MERMAID attribute and growth form. These are the cases in this source:
+
+```{r}
+#| label: many-to-one
+mapped %>%
+  distinct(`Label ID`, provider_label, benthic_attribute, growth_form) %>%
+  group_by(benthic_attribute, growth_form) %>%
+  filter(n() > 1) %>%
+  summarise(coralnet_labels = paste(provider_label, collapse = ", "), .groups = "drop")
+```
+
+In this source, for example, *Thick turf algae*, *Grazed or thin turf* and *Turf overgrowing recently dead coral* all become MERMAID *Turf algae*. What that means for analysis:
+
+-   **Translating to MERMAID can't be undone.** Once points are expressed as MERMAID attributes you can't recover the original CoralNet label, so keep `Label ID` alongside the MERMAID columns if you might need it.
+-   **Distinctions the source made are lost.** If your question depends on one of them (thick vs. grazed turf, say), analyse those CoralNet labels directly rather than through the crosswalk.
+-   **Combining sources works.** Different sources' labels for the same thing end up under one MERMAID attribute, which is the point of the crosswalk.
+
+The reverse, one CoralNet label mapping to **several** MERMAID rows, would make a label ambiguous. The crosswalk doesn't currently contain any such case. The `relationship = "many-to-one"` in section 4 already guards against it, and you can check the whole crosswalk directly:
+
+```{r}
+#| label: one-to-many-check
+coralnet %>%
+  count(provider_id) %>%
+  filter(n > 1) %>%
+  nrow()
+```
+
+------------------------------------------------------------------------
+
+## Appendix: building a training label set
+
+The same translation is a starting point for training a classifier on MERMAID classes. A common approach is to treat each attribute and growth form combination as a class and keep only classes with enough examples:
+
+```{r}
+#| label: training-classes
+min_points <- 100
+
+classes <- benthic %>%
+  count(category, benthic_attribute, growth_form, name = "points", sort = TRUE)
+
+cat(sum(classes$points >= min_points), "of", nrow(classes),
+    "classes have at least", min_points, "points\n")
+
+head(classes, 10)
+```
