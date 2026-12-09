@@ -120,6 +120,14 @@ Once per day `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.par
 
 [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 
-## Suggested attribution
+## Citing data in the bucket
+
+MERMAID data in the bucket is anonymized, with no metadata or organization tracing back to individual MERMAID projects. Therefore, publications using MERMAID data may cite the bucket without naming an author:
+
+> Community coral reef image classification training data was accessed on `DATE` from https://registry.opendata.aws/coralreef-image-classification-training.
+
+If future participating partners choose to have metadata or organization tracing back to individual projects, they may prefer to have individual projects cited with authors named.
+
+## Citing this repository
 
 MERMAID. Documentation and tutorials for community coral reef image classification training data bucket. https://github.com/data-mermaid/image-classification-open-data.
