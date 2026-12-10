@@ -1,0 +1,330 @@
+---
+title: "Translating CoralNet labels to MERMAID with the LabelMapping API"
+subtitle: "Python version"
+date: 12/03/2026
+format:
+    html:
+        embed-resources: true
+toc: true
+title-block-banner: "#f0f3f5"
+title-block-banner-color: "black"
+include-after-body: "footer.html"
+jupyter: python3
+---
+
+Image annotation platforms each use their own labels. CoralNet sources define their own labelsets, ReefCloud has its own label scheme, and MERMAID uses a hierarchy of **benthic attributes** (for example *Porites astreoides* → *Porites* → Hard coral) combined with optional **growth forms** (Massive, Branching, Encrusting, ...).
+
+MERMAID's **LabelMapping** endpoint is a crosswalk between those schemes: each row says that a provider's label corresponds to a MERMAID benthic attribute and, where relevant, a growth form.
+
+```
+https://api.datamermaid.org/v1/classification/labelmappings/
+```
+
+The endpoint is public, so no MERMAID account or API key is needed. This tutorial uses it to:
+
+1.  see what the crosswalk contains;
+2.  look up a single CoralNet label;
+3.  go the other way, from a MERMAID attribute and growth form to CoralNet labels;
+4.  translate a whole CoralNet source's annotations into MERMAID taxonomy;
+5.  roll those annotations up to MERMAID's top-level benthic categories and compute percent cover;
+6.  understand where the translation loses detail.
+
+The example data is the public CoralNet source [Little Cayman MarineGEO](https://coralnet.ucsd.edu/source/4091/) (source 4091), as stored in the community `coral-reef-training` bucket.
+
+------------------------------------------------------------------------
+
+## Setting up the environment
+
+We use [`datamermaid`](https://github.com/data-mermaid/py-datamermaid), MERMAID's Python client, plus pandas.
+
+```{python}
+#| label: setup
+# pip install "datamermaid[pandas] @ git+https://github.com/data-mermaid/py-datamermaid"
+
+import pandas as pd
+from datamermaid import MermaidClient
+
+pd.set_option("display.width", 120)
+pd.set_option("display.max_columns", 10)
+pd.set_option("display.max_colwidth", None)
+
+# Reference endpoints such as label mappings need no credentials
+client = MermaidClient()
+
+# CoralNet source 4091 in the community training bucket (public, read over https)
+SOURCE_URL = "https://coral-reef-training.s3.us-east-1.amazonaws.com/coralnet/s4091/"
+```
+
+------------------------------------------------------------------------
+
+## 1. What is in the crosswalk?
+
+`client.label_mappings.list()` pages through the endpoint and `.to_df()` turns the result into a DataFrame.
+
+```{python}
+#| label: crosswalk
+crosswalk = client.label_mappings.list().to_df()
+crosswalk.head()
+```
+
+Each row has:
+
+| Column | Meaning |
+|------------------------------------|------------------------------------|
+| `provider` | `CoralNet` or `ReefCloud` |
+| `provider_id` | The provider's label ID. For CoralNet this is the global label ID, the number in a label's URL (`coralnet.ucsd.edu/label/<id>/`) |
+| `provider_label` | The provider's label name |
+| `benthic_attribute_id`, `benthic_attribute_name` | The MERMAID benthic attribute it maps to |
+| `growth_form_id`, `growth_form_name` | The MERMAID growth form, if the label implies one (often empty) |
+
+A quick summary per provider:
+
+```{python}
+#| label: crosswalk-summary
+crosswalk.groupby("provider").agg(
+    mappings=("id", "size"),
+    mermaid_attributes=("benthic_attribute_id", "nunique"),
+    with_growth_form=("growth_form_id", "count"),
+)
+```
+
+Many provider labels can point at the same MERMAID attribute, which is why there are fewer distinct attributes than mappings. Section 6 comes back to that.
+
+For the rest of the tutorial we only need the CoralNet rows:
+
+```{python}
+#| label: coralnet-crosswalk
+coralnet = crosswalk[crosswalk["provider"] == "CoralNet"]
+```
+
+------------------------------------------------------------------------
+
+## 2. Looking up a single CoralNet label
+
+The endpoint can filter on any of its columns, so you can ask the API directly instead of downloading the whole table. Filters match exactly (including case).
+
+By label name:
+
+```{python}
+#| label: lookup-by-name
+cols = ["provider_id", "provider_label", "benthic_attribute_name", "growth_form_name"]
+
+client.label_mappings.list(
+    provider="CoralNet", provider_label="Thick turf algae"
+).to_df()[cols]
+```
+
+By CoralNet label ID, which is safer than the name because names are not guaranteed to be unique across CoralNet:
+
+```{python}
+#| label: lookup-by-id
+client.label_mappings.list(provider="CoralNet", provider_id="2453").to_df()[cols]
+```
+
+------------------------------------------------------------------------
+
+## 3. From a MERMAID attribute back to CoralNet labels
+
+The same filters work in the other direction. Which CoralNet labels map to MERMAID's *Sponge* attribute, and with which growth forms?
+
+```{python}
+#| label: reverse-lookup
+sponges = client.label_mappings.list(
+    provider="CoralNet", benthic_attribute__name="Sponge"
+).to_df()
+
+sponges["growth_form_name"].fillna("(none)").value_counts()
+```
+
+Adding a growth form narrows it further, for example to massive sponges:
+
+```{python}
+#| label: reverse-lookup-growth-form
+client.label_mappings.list(
+    provider="CoralNet", benthic_attribute__name="Sponge", growth_form__name="Massive"
+).to_df()[cols]
+```
+
+This is how you would find every CoralNet label that should count towards a MERMAID category when assembling data from several sources.
+
+------------------------------------------------------------------------
+
+## 4. Translating a CoralNet source's annotations
+
+Each CoralNet source in the bucket has an `annotations.csv` with one row per annotated point. The columns that matter here are `Image ID`, `Row`, `Column`, `Label ID` and `Status`.
+
+Read `Label ID` as text so that it matches the crosswalk's `provider_id`. If the types differ, the join below silently matches nothing.
+
+```{python}
+#| label: load-annotations
+annotations = pd.read_csv(
+    SOURCE_URL + "annotations.csv",
+    dtype={"Image ID": str, "Label ID": str},
+)
+
+# Keep only confirmed (human-verified) points
+annotations = annotations[annotations["Status"] == "Confirmed"]
+
+print(
+    f"{len(annotations):,} confirmed points on "
+    f"{annotations['Image ID'].nunique():,} images, "
+    f"using {annotations['Label ID'].nunique()} CoralNet labels"
+)
+```
+
+Join on the CoralNet **label ID**, not the short code in `Label code`, because short codes are chosen per source while label IDs are global.
+
+`validate="many_to_one"` makes pandas raise an error if any CoralNet label maps to more than one MERMAID row, which would otherwise duplicate points (see section 6).
+
+```{python}
+#| label: join-crosswalk
+mapped = annotations.merge(
+    coralnet[["provider_id", "provider_label", "benthic_attribute_id",
+              "benthic_attribute_name", "growth_form_name"]],
+    left_on="Label ID",
+    right_on="provider_id",
+    how="left",
+    validate="many_to_one",
+)
+
+mapped[["Image ID", "Row", "Column", "provider_label",
+        "benthic_attribute_name", "growth_form_name"]].head()
+```
+
+### How much of the source is covered?
+
+The crosswalk is still growing, so a few labels in any given source may not be mapped yet. Always check what share of points translated before going further:
+
+```{python}
+#| label: coverage
+is_mapped = mapped["benthic_attribute_id"].notna()
+
+print(f"Points mapped to a MERMAID attribute: {is_mapped.mean():.1%}")
+print(f"CoralNet labels without a mapping:    "
+      f"{mapped.loc[~is_mapped, 'Label ID'].nunique()}")
+```
+
+Here almost every point translates, so we drop the rest. If a source you care about has a large unmapped share, let the MERMAID team know which labels are missing.
+
+```{python}
+#| label: drop-unmapped
+mapped = mapped[is_mapped]
+```
+
+------------------------------------------------------------------------
+
+## 5. Rolling up to MERMAID benthic categories
+
+MERMAID benthic attributes form a tree, and every attribute knows the top-level category at the root of its tree (Hard coral, Soft coral, Macroalgae, Turf algae, Sand, ...). The benthic attributes endpoint is public too.
+
+```{python}
+#| label: benthic-attributes
+attributes = client.benthic_attributes.list().to_df()
+
+# top_level_category is an attribute ID; turn it into a name
+attribute_names = attributes.set_index("id")["name"]
+attributes["category"] = attributes["top_level_category"].map(attribute_names)
+
+mapped = mapped.merge(
+    attributes[["id", "category"]],
+    left_on="benthic_attribute_id",
+    right_on="id",
+    how="left",
+)
+
+mapped["category"].value_counts()
+```
+
+The *Other* category holds things that aren't benthos, such as shadows and transect tape. Leave those points out so they don't dilute the cover of real benthic categories.
+
+Percent cover is calculated per image (the category's share of that image's remaining points) and then averaged across images:
+
+```{python}
+#| label: percent-cover
+benthic = mapped[mapped["category"] != "Other"]
+
+cover_per_image = pd.crosstab(
+    benthic["Image ID"], benthic["category"], normalize="index"
+) * 100
+
+cover = (
+    cover_per_image.agg(["mean", "std"]).T
+    .rename(columns={"mean": "mean_cover_pct", "std": "sd"})
+    .sort_values("mean_cover_pct", ascending=False)
+    .round(1)
+)
+cover
+```
+
+The same approach works at a finer level: group by `benthic_attribute_name` instead of `category` for attribute-level cover, for example hard coral by genus or species.
+
+```{python}
+#| label: hard-coral-attributes
+(
+    benthic[benthic["category"] == "Hard coral"]["benthic_attribute_name"]
+    .value_counts()
+    .head(10)
+)
+```
+
+------------------------------------------------------------------------
+
+## 6. Where the translation loses detail
+
+The crosswalk is **many-to-one**: several CoralNet labels can map to the same MERMAID attribute and growth form. These are the cases in this source:
+
+```{python}
+#| label: many-to-one
+source_labels = mapped.drop_duplicates("Label ID")
+
+collapsed = (
+    source_labels
+    .groupby(["benthic_attribute_name", source_labels["growth_form_name"].fillna("")])
+    ["provider_label"].agg(list)
+)
+collapsed[collapsed.str.len() > 1].str.join(", ")
+```
+
+In this source, for example, *Thick turf algae*, *Grazed or thin turf* and *Turf overgrowing recently dead coral* all become MERMAID *Turf algae*. What that means for analysis:
+
+-   **Translating to MERMAID can't be undone.** Once points are expressed as MERMAID attributes you can't recover the original CoralNet label, so keep `Label ID` alongside the MERMAID columns if you might need it.
+-   **Distinctions the source made are lost.** If your question depends on one of them (thick vs. grazed turf, say), analyse those CoralNet labels directly rather than through the crosswalk.
+-   **Combining sources works.** Different sources' labels for the same thing end up under one MERMAID attribute, which is the point of the crosswalk.
+
+The reverse, one CoralNet label mapping to **several** MERMAID rows, would make a label ambiguous. The crosswalk doesn't currently contain any such case. The `validate="many_to_one"` in section 4 already guards against it, and you can check the whole crosswalk directly:
+
+```{python}
+#| label: one-to-many-check
+duplicated_ids = coralnet["provider_id"].duplicated(keep=False)
+print(f"CoralNet labels mapped to more than one MERMAID row: "
+      f"{coralnet.loc[duplicated_ids, 'provider_id'].nunique()}")
+```
+
+------------------------------------------------------------------------
+
+## Appendix: building a training label set
+
+The same translation is a starting point for training a classifier on MERMAID classes. A common approach is to treat each attribute and growth form combination as a class and keep only classes with enough examples:
+
+```{python}
+#| label: training-classes
+classes = (
+    benthic
+    .assign(growth_form_name=benthic["growth_form_name"].fillna(""))
+    .groupby(["category", "benthic_attribute_name", "growth_form_name"])
+    .size()
+    .rename("points")
+    .reset_index()
+    .sort_values("points", ascending=False)
+)
+
+MIN_POINTS = 100
+print(f"{(classes['points'] >= MIN_POINTS).sum()} of {len(classes)} classes "
+      f"have at least {MIN_POINTS} points")
+classes.head(10)
+```
+
+```{python}
+#| label: close-client
+client.close()
+```
