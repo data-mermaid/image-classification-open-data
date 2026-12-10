@@ -116,7 +116,7 @@ Once per day `s3://coral-reef-training/mermaid/mermaid_confirmed_annotations.par
 - [Tutorial for R users](https://data-mermaid.github.io/image-classification-open-data/image-classification-open-data-tutorial_R.html)
 - [Tutorial for Python users](https://data-mermaid.github.io/image-classification-open-data/image-classification-open-data-tutorial_Python.html)
 
-## License
+## License for the bucket
 
 [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 
